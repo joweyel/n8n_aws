@@ -13,6 +13,8 @@ into an independent, cloud-hosted instance reachable from both laptop and PC.
 > script's data-volume detection assumes exactly one extra blank EBS disk (see
 > [Troubleshooting](#troubleshooting)).
 
+![n8n running on the deployed instance](assets/images/n8n_deployed_ui.png)
+
 ---
 
 ## Contents
