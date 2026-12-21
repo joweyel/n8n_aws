@@ -1,0 +1,14 @@
+# Copy to terraform.tfvars (git-ignored) and fill in the one manual secret.
+# Everything else has a working default in variables.tf; override only if needed.
+
+# ---- The only value you must supply by hand ----
+# ngrok dashboard -> Your Authtoken. Nothing can generate this.
+ngrok_authtoken = "REPLACE_WITH_YOUR_NGROK_AUTHTOKEN"
+
+# ---- Common overrides (optional) ----
+# region            = "eu-central-1"
+# availability_zone = "eu-central-1a"
+# instance_type     = "t3.small"
+# ngrok_domain      = "your-domain.ngrok-free.dev"
+# backup_bucket_name = "my-unique-n8n-backups"   # else auto-named from account id
+# backup_retention_days = 365

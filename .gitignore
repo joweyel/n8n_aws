@@ -1,0 +1,20 @@
+# Secrets and state must never be committed.
+# terraform.tfstate holds generated secrets in PLAINTEXT (see README).
+infra/terraform.tfvars
+infra/*.tfstate
+infra/*.tfstate.*
+infra/.terraform/
+# NOTE: infra/.terraform.lock.hcl IS tracked on purpose (pins provider versions).
+infra/crash.log
+
+# Never commit a real .env.
+docker/.env
+.env
+
+# Local offline exports hold DECRYPTED credentials (plaintext secrets).
+exports/
+# Belt-and-suspenders: never commit these export artifacts, wherever they land.
+credentials.json
+encryption-key.txt
+*.dump
+offline/

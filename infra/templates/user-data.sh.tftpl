@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Boot script for the n8n instance (Amazon Linux 2023). Idempotent: safe on
+# every start, not just first boot. Runs as root via cloud-init.
+set -euo pipefail
+exec > >(tee -a /var/log/n8n-bootstrap.log) 2>&1
+echo "=== n8n bootstrap $(date -u +%FT%TZ) ==="
+
+APP_DIR=/opt/n8n
+DATA_DIR=$APP_DIR/data
+DOCKER_DATA_ROOT=$DATA_DIR/docker
+
+# ------------------------------------------------------------------ packages
+dnf -y update
+dnf -y install docker jq awscli cronie
+systemctl enable --now crond
+
+# Docker Compose v2 plugin - AL2023's docker package does NOT bundle it, so
+# `docker compose` is unavailable until we drop the plugin binary in place.
+DOCKER_CLI_PLUGINS=/usr/local/lib/docker/cli-plugins
+mkdir -p "$DOCKER_CLI_PLUGINS"
+curl -fsSL https://github.com/docker/compose/releases/download/v2.29.7/docker-compose-linux-x86_64 \
+  -o "$DOCKER_CLI_PLUGINS/docker-compose"
+chmod +x "$DOCKER_CLI_PLUGINS/docker-compose"
+
+# ------------------------------------------------------ mount the data volume
+# The attachment is requested at /dev/sdf, but Nitro instances expose it as an
+# NVMe device. Find the one unmounted whole disk that has no partitions/filesystem.
+mkdir -p "$DATA_DIR"
+find_data_disk() {
+  local root_src root_disk d
+  root_src=$(findmnt -no SOURCE / || true)
+  root_disk=$(lsblk -no PKNAME "$root_src" 2>/dev/null || true)
+  for d in $(lsblk -dpno NAME,TYPE | awk '$2=="disk"{print $1}'); do
+    [ "$(basename "$d")" = "$root_disk" ] && continue
+    # skip disks that already carry a mounted filesystem
+    if lsblk -no MOUNTPOINT "$d" | grep -q .; then continue; fi
+    echo "$d"; return 0
+  done
+  return 1
+}
+
+DATA_DISK=""
+for _ in $(seq 1 30); do
+  DATA_DISK=$(find_data_disk || true)
+  [ -n "$DATA_DISK" ] && break
+  echo "waiting for data volume to attach..."; sleep 5
+done
+[ -n "$DATA_DISK" ] || { echo "ERROR: data volume not found"; exit 1; }
+echo "data disk: $DATA_DISK"
+
+# Format ONLY if it has no filesystem yet (first boot). Never reformat existing data.
+if ! blkid "$DATA_DISK" >/dev/null 2>&1; then
+  echo "no filesystem found -> creating ext4 (first boot)"
+  mkfs -t ext4 -L n8n-data "$DATA_DISK"
+fi
+
+# Mount by UUID via fstab (nofail so a missing volume never blocks boot).
+UUID=$(blkid -s UUID -o value "$DATA_DISK")
+grep -q "$UUID" /etc/fstab || echo "UUID=$UUID $DATA_DIR ext4 defaults,nofail 0 2" >> /etc/fstab
+mountpoint -q "$DATA_DIR" || mount "$DATA_DIR"
+
+# ------------------------------------------------- point Docker at the volume
+# All Docker state (images + named volumes) then lives on the persistent EBS,
+# so db_storage/n8n_storage survive instance replacement.
+mkdir -p "$DOCKER_DATA_ROOT"
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<EOF
+{ "data-root": "$DOCKER_DATA_ROOT" }
+EOF
+systemctl enable docker
+systemctl restart docker
+
+# ------------------------------------------------------- write the stack files
+mkdir -p "$APP_DIR"
+echo '${compose_b64}'  | base64 -d > "$APP_DIR/docker-compose.yml"
+echo '${initdata_b64}' | base64 -d > "$APP_DIR/init-data.sh"
+echo '${backup_b64}'   | base64 -d > "$APP_DIR/backup.sh"
+chmod +x "$APP_DIR/init-data.sh" "$APP_DIR/backup.sh"
+
+# ------------------------------------------------- build .env from SSM + config
+# Secrets/config are pulled from SSM at boot; non-secret backup settings come
+# from Terraform. The .env is root-only.
+umask 077
+{
+  aws ssm get-parameters-by-path --path "${ssm_prefix}/" --recursive --with-decryption \
+    --region "${region}" --output json \
+    | jq -r '.Parameters[] | "\(.Name | sub("^${ssm_prefix}/";""))=\(.Value)"'
+  echo "AWS_DEFAULT_REGION=${region}"
+  echo "BACKUP_BUCKET=${backup_bucket}"
+  echo "BACKUP_KMS_KEY_ID=${backup_kms_key_id}"
+} > "$APP_DIR/.env"
+chmod 600 "$APP_DIR/.env"
+
+# --------------------------------------------------------------- start n8n
+cd "$APP_DIR"
+docker compose pull
+docker compose up -d
+
+# ------------------------------------------------------- daily backup at 03:00
+cat > /etc/cron.d/n8n-backup <<EOF
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+0 3 * * * root $APP_DIR/backup.sh >> /var/log/n8n-backup.log 2>&1
+EOF
+chmod 644 /etc/cron.d/n8n-backup
+
+echo "=== n8n bootstrap complete $(date -u +%FT%TZ) ==="
